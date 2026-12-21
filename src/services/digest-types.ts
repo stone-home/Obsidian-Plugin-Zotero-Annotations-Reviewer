@@ -24,6 +24,8 @@ export type DigestRecord = DigestInput & {
 	zotero_key?: string;
 	/** Accepted without a Zotero item: the user imports it by hand. */
 	manual_import?: boolean;
+	/** Skipped at Accept because Zotero already holds it; how it was matched. */
+	found_in_zotero?: 'doi' | 'title' | 'url';
 	batch?: string;
 };
 

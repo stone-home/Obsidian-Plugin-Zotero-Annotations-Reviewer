@@ -73,7 +73,7 @@ describe('ZoteroSettingTab, WebhookEditModal, and IconSuggestModal', () => {
 		errorSpy.mockRestore();
 	});
 
-	it('renders General tab, syncs Highlight Notes and Fleeting Notes Folder bidirectionally, resets workspace rows, and updates Zotero/Project settings', async () => {
+	it('renders General tab, has a single fleeting folder field, resets workspace rows, and updates Zotero/Project settings', async () => {
 		settingTab.display();
 
 		const tabLabels = Array.from(
@@ -115,31 +115,31 @@ describe('ZoteroSettingTab, WebhookEditModal, and IconSuggestModal', () => {
 			DEFAULT_PAPER_WORKSPACE.takeawayPath
 		);
 
-		// Bidirectional sync: Highlight Notes (Fleeting) <-> Fleeting Notes Folder
+		// One fleeting folder field: Highlight Notes (Fleeting) also sets fleetingNoteFolder
+		expect(() =>
+			findSettingByName(settingTab.containerEl, 'Fleeting Notes Folder')
+		).toThrow();
 		const hlSetting = findSettingByName(
 			settingTab.containerEl,
 			'Highlight Notes (Fleeting)'
 		);
-		const flSetting = findSettingByName(
-			settingTab.containerEl,
-			'Fleeting Notes Folder'
-		);
 		const hlInput = hlSetting.querySelector('input') as HTMLInputElement;
-		const flInput = flSetting.querySelector('input') as HTMLInputElement;
-
 		hlInput.value = '001-CustomFleeting';
 		hlInput.dispatchEvent(new Event('input'));
 		await flushUi();
-		expect(plugin.settings.fleetingNoteFolder).toBe('001-CustomFleeting');
-		expect(flInput.value).toBe('001-CustomFleeting');
-
-		flInput.value = '001-SyncedBack';
-		flInput.dispatchEvent(new Event('input'));
-		await flushUi();
 		expect(plugin.settings.paperWorkspace.highlightNotesFolder).toBe(
-			'001-SyncedBack'
+			'001-CustomFleeting'
 		);
-		expect(hlInput.value).toBe('001-SyncedBack');
+		expect(plugin.settings.fleetingNoteFolder).toBe('001-CustomFleeting');
+
+		const resetHlBtn = hlSetting.querySelector(
+			'.extra-setting-button'
+		) as HTMLElement;
+		resetHlBtn.click();
+		await flushUi();
+		expect(plugin.settings.fleetingNoteFolder).toBe(
+			DEFAULT_PAPER_WORKSPACE.highlightNotesFolder
+		);
 
 		// Zotero Port, Citation Key, Annotation Key, Project Linker inputs
 		const portInput = findSettingByName(

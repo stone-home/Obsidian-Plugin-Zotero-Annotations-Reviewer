@@ -26,7 +26,10 @@ import {
 } from '../services/digest-types';
 import {
 	ZoteroCollection,
+	ZoteroExistingItem,
+	ZoteroExistingLookup,
 	ZoteroLocalClient,
+	ZoteroMatchField,
 	ZoteroStatus,
 	acceptRecord,
 	directionTags,
@@ -111,7 +114,7 @@ export function getDigestServices(plugin: ZoteroGKPlugin): DigestServices {
 }
 
 type HubTab = 'library' | 'digest';
-type Mode = 'card' | 'accept' | 'reject' | 'invalid';
+type Mode = 'card' | 'accept' | 'existing' | 'reject' | 'invalid';
 type StatusFilter = 'all' | DigestStatus;
 type LibraryQuickFilter = 'all' | 'core' | 'takeaway';
 
@@ -120,6 +123,18 @@ const STATUS_LABELS: Record<DigestStatus, string> = {
 	accepted: 'Accepted',
 	rejected: 'Rejected',
 };
+
+const MATCH_LABELS: Record<ZoteroMatchField, string> = {
+	doi: 'DOI',
+	title: 'title',
+	url: 'URL',
+};
+
+function badgeText(record: DigestRecord): string {
+	if (record.found_in_zotero) return 'In Zotero';
+	if (record.manual_import) return 'Accepted · manual';
+	return STATUS_LABELS[record.status];
+}
 
 /**
  * Unified Paper Hub window supporting:
@@ -145,6 +160,10 @@ export class PaperDigestView extends ItemView {
 	private busy = false;
 	private error = '';
 	private offerManual = false;
+	/** The library item found for the selected paper when Accept was clicked. */
+	private existing: ZoteroExistingItem | undefined;
+	/** Shown in the accept panel when the library check failed. */
+	private lookupHint = '';
 	private detailScroll = 0;
 	private collectionScroll = 0;
 	private listScroll = 0;
@@ -462,8 +481,34 @@ export class PaperDigestView extends ItemView {
 		this.render();
 	}
 
-	private startAccept(): void {
-		if (!this.canTriage()) return;
+	/**
+	 * Looks the paper up in Zotero first. A match offers Skip instead of the
+	 * accept panel; a failed check still opens the panel, with a hint.
+	 */
+	private async startAccept(): Promise<void> {
+		const record = this.selected();
+		if (!record || !this.canTriage()) return;
+		this.busy = true;
+		this.render();
+		const found = await this.svc.zotero
+			.findExisting(record)
+			.catch((e: Error): ZoteroExistingLookup => ({
+				ok: false,
+				reason: e.message,
+			}));
+		this.busy = false;
+		if (this.selectedKey !== record.key || this.mode !== 'card') {
+			this.render();
+			return;
+		}
+		if (found.ok && found.match) {
+			this.existing = found.match;
+			this.setMode('existing');
+			return;
+		}
+		this.lookupHint = found.ok
+			? ''
+			: `Could not check Zotero for an existing copy: ${found.reason}.`;
 		const settings = this.svc.settings();
 		const directions = new Set(this.directions().map((item) => item.id));
 		const collections = new Set(this.collections().map((item) => item.key));
@@ -537,6 +582,20 @@ export class PaperDigestView extends ItemView {
 		await this.finishAccept(record, choices, result.key);
 	}
 
+	/** Records the paper as accepted against the library item it matched. */
+	private async skipExisting(): Promise<void> {
+		const record = this.selected();
+		const match = this.existing;
+		if (!record || !match || this.mode !== 'existing' || this.busy) return;
+		const before = this.visible();
+		const index = before.findIndex((item) => item.key === record.key);
+		await this.persist(() =>
+			this.svc.store.markInZotero(record.key, match.key, match.by)
+		);
+		this.selectNextUnchecked(before, index);
+		this.setMode('card');
+	}
+
 	/** Marks the paper accepted without creating a Zotero item. */
 	private async acceptManually(): Promise<void> {
 		const record = this.selected();
@@ -567,9 +626,12 @@ export class PaperDigestView extends ItemView {
 	private async undo(key: string): Promise<void> {
 		const record = this.svc.store.get(key);
 		if (!record || record.status === 'unchecked') return;
-		const wasAccepted = record.status === 'accepted';
+		const createdInZotero =
+			record.status === 'accepted' &&
+			Boolean(record.zotero_key) &&
+			!record.found_in_zotero;
 		await this.persist(() => this.svc.store.restore(key));
-		if (wasAccepted) {
+		if (createdInZotero) {
 			new Notice(
 				'Paper Digest: restored to unchecked. The item already created in Zotero was not removed.'
 			);
@@ -639,7 +701,8 @@ export class PaperDigestView extends ItemView {
 			if (this.hubTab === 'digest' && this.mode === 'card') this.startReject();
 		});
 		bind('ArrowRight', () => {
-			if (this.hubTab === 'digest' && this.mode === 'card') this.startAccept();
+			if (this.hubTab === 'digest' && this.mode === 'card')
+				void this.startAccept();
 		});
 		bind('ArrowDown', () => {
 			if (this.hubTab === 'library') this.moveLibrary(1);
@@ -652,6 +715,8 @@ export class PaperDigestView extends ItemView {
 		bind('Enter', () => {
 			if (this.hubTab === 'digest' && this.mode === 'accept') {
 				void this.confirmAccept();
+			} else if (this.hubTab === 'digest' && this.mode === 'existing') {
+				void this.skipExisting();
 			}
 		});
 		bind('Escape', () => {
@@ -1362,9 +1427,7 @@ export class PaperDigestView extends ItemView {
 			const side = row.createDiv({ cls: 'zotero-digest-list-side' });
 			side.createSpan({
 				cls: `zotero-digest-badge is-${record.status}`,
-				text: record.manual_import
-					? 'Accepted · manual'
-					: STATUS_LABELS[record.status],
+				text: badgeText(record),
 			});
 			if (record.status !== 'unchecked') {
 				const undo = side.createEl('button', { text: 'Undo' });
@@ -1411,10 +1474,46 @@ export class PaperDigestView extends ItemView {
 			el.onclick = onClick;
 		};
 		button('✗ Reject ←', 'mod-warning', () => this.startReject());
-		button('✓ Accept →', 'mod-cta', () => this.startAccept());
+		button('✓ Accept →', 'mod-cta', () => void this.startAccept());
+		if (this.busy && this.mode === 'card') {
+			detail.createDiv({ cls: 'zotero-digest-hint', text: 'Checking Zotero…' });
+		}
 
 		if (this.mode === 'accept') this.renderAcceptPanel(detail, record);
+		if (this.mode === 'existing' && this.existing) {
+			this.renderExistingPanel(detail, this.existing);
+		}
 		if (this.mode === 'reject') this.renderRejectPanel(detail);
+	}
+
+	private renderExistingPanel(detail: HTMLElement, match: ZoteroExistingItem): void {
+		const panel = detail.createDiv({ cls: 'zotero-digest-panel' });
+		panel.createDiv({
+			cls: 'zotero-digest-panel-title',
+			text: 'Already in Zotero',
+		});
+		panel.createDiv({
+			cls: 'zotero-digest-meta',
+			text: `Matched by ${MATCH_LABELS[match.by]}`,
+		});
+		panel.createDiv({ text: match.title });
+		panel.createDiv({
+			cls: 'zotero-digest-meta',
+			text: match.doi ? `DOI ${match.doi}` : 'no DOI',
+		});
+		panel.createEl('a', {
+			text: 'Show in Zotero',
+			href: `zotero://select/library/items/${match.key}`,
+		});
+		const buttons = panel.createDiv({ cls: 'zotero-digest-actions' });
+		const cancel = buttons.createEl('button', { text: 'Cancel (Esc)' });
+		cancel.onclick = () => this.setMode('card');
+		const skip = buttons.createEl('button', {
+			cls: 'mod-cta',
+			text: 'Skip · already in Zotero (Enter)',
+		});
+		skip.disabled = this.busy;
+		skip.onclick = () => void this.skipExisting();
 	}
 
 	private renderDecision(detail: HTMLElement, record: DigestRecord): void {
@@ -1429,6 +1528,14 @@ export class PaperDigestView extends ItemView {
 			const reason = record.reject_reason ?? '';
 			panel.createDiv({
 				text: `Rejected: ${labels.get(reason) ?? reason} · ${day}`,
+			});
+		} else if (record.found_in_zotero) {
+			panel.createDiv({
+				text: `Already in Zotero, matched by ${MATCH_LABELS[record.found_in_zotero]} · ${day}`,
+			});
+			panel.createEl('a', {
+				text: 'Show in Zotero',
+				href: `zotero://select/library/items/${record.zotero_key ?? ''}`,
 			});
 		} else {
 			const where =
@@ -1504,6 +1611,9 @@ export class PaperDigestView extends ItemView {
 				cls: 'zotero-digest-hint',
 				text: 'This paper has no DOI, so Zotero cannot look it up.',
 			});
+		}
+		if (this.lookupHint) {
+			panel.createDiv({ cls: 'zotero-digest-hint', text: this.lookupHint });
 		}
 		if (this.error)
 			panel.createDiv({ cls: 'zotero-digest-error', text: this.error });

@@ -1,3 +1,4 @@
+import { ZoteroLocalClient } from '../../../src/services/digest-zotero';
 import {
 	parseCoreNoteContent,
 	resolvePaperPaths,
@@ -53,14 +54,38 @@ async function flushUi(): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** A Zotero API item as the local API's /items/top search returns it. */
+const zoteroItem = (key: string, data: Record<string, unknown> = {}) => ({
+	key,
+	version: 3,
+	library: { type: 'user', id: 0 },
+	data: {
+		key,
+		version: 3,
+		itemType: 'journalArticle',
+		title: '',
+		DOI: '',
+		url: '',
+		extra: '',
+		...data,
+	},
+});
+
+/** Reply to a library search: a JSON body (status 200 unless given) or a failure. */
+type SearchReply = { status?: number; body: unknown } | Error;
+
 describe('PaperDigestView & Digest registration helpers', () => {
 	let posted: Record<string, unknown>[];
+	let searches: URL[];
+	let searchReply: (params: URLSearchParams) => SearchReply | Promise<SearchReply>;
 	let errorSpy: jest.SpyInstance;
 
 	beforeEach(() => {
 		resetObsidianMocks();
 		Platform.isDesktopApp = true;
 		posted = [];
+		searches = [];
+		searchReply = () => ({ body: [] });
 		errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
 		Object.defineProperty(navigator, 'clipboard', {
 			value: { writeText: jest.fn(async () => undefined) },
@@ -70,6 +95,23 @@ describe('PaperDigestView & Digest registration helpers', () => {
 		requestUrl.mockImplementation(async (raw: RequestUrlParam | string) => {
 			const req = typeof raw === 'string' ? { url: raw } : raw;
 			const url = req.url;
+			if (url.includes('/api/users/0/items/top')) {
+				const parsed = new URL(url);
+				searches.push(parsed);
+				const reply = await searchReply(parsed.searchParams);
+				if (reply instanceof Error) throw reply;
+				const text =
+					typeof reply.body === 'string'
+						? reply.body
+						: JSON.stringify(reply.body);
+				return {
+					status: reply.status ?? 200,
+					headers: {} as Record<string, string>,
+					text,
+					json: reply.body,
+					arrayBuffer: new ArrayBuffer(0),
+				};
+			}
 			if (url.endsWith('/collections')) {
 				return {
 					status: 200,
@@ -387,6 +429,451 @@ describe('PaperDigestView & Digest registration helpers', () => {
 
 		expect(posted[0].tags).toEqual([{ tag: 'dir/llm-serving' }]);
 		expect(saved().a.directions).toEqual(['llm-serving']);
+	});
+
+	describe('Accept first checks whether the paper is already in Zotero', () => {
+		const DIRECTIONS = { directions: [{ id: 'sys', label: 'Systems' }] };
+
+		/** Answers each library search from a map keyed by `qmode|q`; others get `[]`. */
+		const answerByQuery =
+			(results: Record<string, unknown[]>) =>
+			(params: URLSearchParams): SearchReply => ({
+				body: results[`${params.get('qmode')}|${params.get('q')}`] ?? [],
+			});
+		const queries = () =>
+			searches.map((url) => [
+				url.searchParams.get('qmode'),
+				url.searchParams.get('q'),
+			]);
+		/** Requests that would write to Zotero (authorize or create an item). */
+		const zoteroWrites = () =>
+			requestUrl.mock.calls
+				.map(([raw]) => (typeof raw === 'string' ? { url: raw } : raw))
+				.filter(
+					(req) =>
+						(req as RequestUrlParam).method === 'POST' &&
+						req.url.includes('/api/')
+				);
+		const badgeOf = (root: HTMLElement, title: string) =>
+			Array.from(root.querySelectorAll('.zotero-digest-list-row'))
+				.find(
+					(row) =>
+						row.querySelector('.zotero-digest-list-title')?.textContent ===
+						title
+				)
+				?.querySelector('.zotero-digest-badge')?.textContent;
+		const detailText = (root: HTMLElement) =>
+			root.querySelector('.zotero-digest-detail')?.textContent ?? '';
+		const buttonTexts = (root: HTMLElement) =>
+			Array.from(root.querySelectorAll('button')).map(
+				(button) => button.textContent ?? ''
+			);
+
+		it('offers Skip for a DOI match and Skip accepts it against the existing item without writing', async () => {
+			searchReply = answerByQuery({
+				'everything|10.1000/a': [
+					zoteroItem('EXIST1', { title: 'Stored Title A', DOI: '10.1000/A' }),
+				],
+			});
+			const { click, root, texts, saved } = await openView(DIRECTIONS, {
+				a: paper('a'),
+				bb: paper('bb'),
+			});
+			expect(searches).toHaveLength(0);
+
+			await click('.zotero-digest-actions button', 'Accept');
+
+			expect(queries()).toEqual([['everything', '10.1000/a']]);
+			const text = root.textContent ?? '';
+			expect(text).toContain('Already in Zotero');
+			expect(text).toContain('Matched by DOI');
+			expect(text).toContain('Stored Title A');
+			expect(text).toContain('10.1000/A');
+			const link = Array.from(root.querySelectorAll('a')).find((a) =>
+				a.textContent?.includes('Show in Zotero')
+			);
+			expect(link?.getAttribute('href')).toBe(
+				'zotero://select/library/items/EXIST1'
+			);
+			expect(buttonTexts(root)).toContain('Cancel (Esc)');
+			expect(buttonTexts(root).some((label) => label.includes('Skip'))).toBe(
+				true
+			);
+			expect(text).not.toContain('Confirm');
+			expect(root.querySelectorAll('.zotero-digest-chip')).toHaveLength(0);
+			expect(
+				root.querySelectorAll('.zotero-digest-collection input')
+			).toHaveLength(0);
+
+			await click('button', 'Skip');
+
+			expect(posted).toHaveLength(0);
+			expect(zoteroWrites()).toHaveLength(0);
+			expect(saved().a).toMatchObject({
+				status: 'accepted',
+				zotero_key: 'EXIST1',
+				found_in_zotero: 'doi',
+			});
+			expect(typeof saved().a.decided_at).toBe('string');
+			expect(saved().a).not.toHaveProperty('manual_import');
+			expect(texts('.zotero-digest-title')).toEqual(['Title bb']);
+			expect(badgeOf(root, 'Title a')).toBe('In Zotero');
+
+			await click('.zotero-digest-list-row', 'Title a');
+			expect(texts('.zotero-digest-title')).toEqual(['Title a']);
+			expect(detailText(root)).toContain('Already in Zotero');
+		});
+
+		it('opens the lookup from ArrowRight and skips a title match with Enter', async () => {
+			searchReply = answerByQuery({
+				'titleCreatorYear|Title a': [
+					zoteroItem('EXIST2', { title: '  title   A ' }),
+				],
+			});
+			const { root, saved, fireKey } = await openView(DIRECTIONS, {
+				a: paper('a'),
+				bb: paper('bb'),
+			});
+
+			await fireKey('ArrowRight');
+
+			expect(queries()).toEqual([
+				['everything', '10.1000/a'],
+				['titleCreatorYear', 'Title a'],
+			]);
+			const text = root.textContent ?? '';
+			expect(text).toContain('Already in Zotero');
+			expect(text).toContain('Matched by title');
+			expect(text).toContain('no DOI');
+			expect(text).not.toContain('Confirm');
+
+			await fireKey('Enter');
+
+			expect(posted).toHaveLength(0);
+			expect(zoteroWrites()).toHaveLength(0);
+			expect(saved().a).toMatchObject({
+				status: 'accepted',
+				zotero_key: 'EXIST2',
+				found_in_zotero: 'title',
+			});
+			expect(saved().a).not.toHaveProperty('manual_import');
+		});
+
+		it('returns to the card unchanged on Escape or Cancel after a URL match', async () => {
+			searchReply = answerByQuery({
+				'everything|https://example.org/a': [
+					zoteroItem('EXIST3', {
+						title: 'Stored under another title',
+						url: 'https://example.org/a/',
+					}),
+				],
+			});
+			const { click, root, texts, saved, fireKey } = await openView(DIRECTIONS, {
+				a: paper('a', { url: 'https://example.org/a' }),
+			});
+
+			await click('.zotero-digest-actions button', 'Accept');
+			expect(queries()).toEqual([
+				['everything', '10.1000/a'],
+				['titleCreatorYear', 'Title a'],
+				['everything', 'https://example.org/a'],
+			]);
+			expect(root.textContent).toContain('Matched by URL');
+			expect(root.textContent).toContain('Stored under another title');
+			expect(root.textContent).toContain('no DOI');
+
+			await fireKey('Escape');
+			expect(root.textContent).not.toContain('Already in Zotero');
+			expect(texts('.zotero-digest-title')).toEqual(['Title a']);
+			expect(saved().a.status).toBe('unchecked');
+
+			await click('.zotero-digest-actions button', 'Accept');
+			expect(root.textContent).toContain('Already in Zotero');
+			await click('button', 'Cancel (Esc)');
+			expect(root.textContent).not.toContain('Already in Zotero');
+			expect(saved().a.status).toBe('unchecked');
+			expect(saved().a).not.toHaveProperty('found_in_zotero');
+			expect(saved().a).not.toHaveProperty('zotero_key');
+			expect(posted).toHaveLength(0);
+		});
+
+		it('shows the usual accept panel without Skip when nothing matches, and confirms as before', async () => {
+			searchReply = answerByQuery({
+				'everything|10.1000/a': [
+					zoteroItem('OTHER1', { title: 'Title a', DOI: '10.48550/arXiv.a' }),
+				],
+				'titleCreatorYear|Title a': [
+					zoteroItem('OTHER2', { title: 'Title a.' }),
+				],
+			});
+			const { click, root, saved } = await openView(DIRECTIONS, {
+				a: paper('a'),
+			});
+
+			await click('.zotero-digest-actions button', 'Accept');
+
+			expect(queries()).toEqual([
+				['everything', '10.1000/a'],
+				['titleCreatorYear', 'Title a'],
+			]);
+			expect(root.textContent).toContain('Confirm (Enter)');
+			expect(root.querySelectorAll('.zotero-digest-chip')).toHaveLength(1);
+			expect(
+				root.querySelectorAll('.zotero-digest-collection input')
+			).toHaveLength(4);
+			expect(root.textContent).not.toContain('Skip');
+			expect(root.textContent).not.toContain('Already in Zotero');
+
+			await click('.zotero-digest-chip', 'Systems');
+			await click('.zotero-digest-actions button', 'Confirm');
+			await flushUi();
+
+			expect(posted).toHaveLength(1);
+			expect(saved().a).toMatchObject({ status: 'accepted', zotero_key: 'ZK1' });
+			expect(saved().a).not.toHaveProperty('found_in_zotero');
+		});
+
+		it.each<[string, SearchReply]>([
+			['an HTTP error', { status: 500, body: 'boom' }],
+			['a failed request', new Error('connect ECONNREFUSED')],
+		])(
+			'keeps the accept panel with a hint when the check meets %s',
+			async (_name, reply) => {
+				searchReply = () => reply;
+				const { click, root, texts, saved } = await openView(DIRECTIONS, {
+					a: paper('a'),
+				});
+
+				await click('.zotero-digest-actions button', 'Accept');
+
+				expect(searches).toHaveLength(1);
+				expect(root.textContent).toContain('Confirm (Enter)');
+				expect(
+					texts('.zotero-digest-hint').some((hint) =>
+						hint.includes('Could not check Zotero')
+					)
+				).toBe(true);
+				expect(root.textContent).not.toContain('Skip');
+
+				await click('.zotero-digest-chip', 'Systems');
+				await click('.zotero-digest-actions button', 'Confirm');
+				await flushUi();
+
+				expect(posted).toHaveLength(1);
+				expect(saved().a).toMatchObject({
+					status: 'accepted',
+					zotero_key: 'ZK1',
+				});
+			}
+		);
+
+		it('restores a skipped paper with Undo and clears the match', async () => {
+			searchReply = answerByQuery({
+				'everything|10.1000/a': [zoteroItem('EXIST4', { DOI: '10.1000/a' })],
+			});
+			const { click, root, saved } = await openView({}, { a: paper('a') });
+
+			await click('.zotero-digest-actions button', 'Accept');
+			await click('button', 'Skip');
+			expect(saved().a).toMatchObject({
+				status: 'accepted',
+				found_in_zotero: 'doi',
+			});
+
+			await click('.zotero-digest-list-row', 'Title a');
+			await click('.zotero-digest-detail button', 'Undo');
+
+			expect(saved().a.status).toBe('unchecked');
+			expect(saved().a).not.toHaveProperty('found_in_zotero');
+			expect(saved().a).not.toHaveProperty('zotero_key');
+			expect(badgeOf(root, 'Title a')).toBe('Unchecked');
+			expect(posted).toHaveLength(0);
+		});
+
+		it('never searches Zotero on open, refresh, selection or reject, only on Accept', async () => {
+			const { click, texts, saved, fireKey } = await openView(DIRECTIONS, {
+				a: paper('a'),
+				bb: paper('bb'),
+				ccc: paper('ccc'),
+			});
+			expect(searches).toHaveLength(0);
+
+			await click('.zotero-digest-list-row', 'Title bb');
+			await fireKey('ArrowDown');
+			await fireKey('ArrowUp');
+			expect(texts('.zotero-digest-title')).toEqual(['Title bb']);
+			clearOpenedMenus();
+			await click('button[aria-label="More"]');
+			getOpenedMenus()[0].items[0].trigger();
+			await flushUi();
+			await click('.zotero-digest-actions button', 'Reject');
+			await click('.zotero-digest-chip', 'Off-topic');
+			await fireKey('ArrowLeft');
+			await fireKey('Escape');
+			expect(saved().bb.status).toBe('rejected');
+			expect(searches).toHaveLength(0);
+
+			expect(texts('.zotero-digest-title')).toEqual(['Title ccc']);
+			await click('.zotero-digest-actions button', 'Accept');
+
+			expect(queries()[0]).toEqual(['everything', '10.1000/ccc']);
+		});
+
+		/** Holds every library search until the test releases it. */
+		function holdSearches() {
+			const pending: ((reply: SearchReply) => void)[] = [];
+			searchReply = () =>
+				new Promise<SearchReply>((resolve) => pending.push(resolve));
+			return {
+				pending,
+				release: async (reply: SearchReply) => {
+					const next = pending.shift();
+					if (!next) throw new Error('no search is waiting');
+					next(reply);
+					await flushUi();
+				},
+			};
+		}
+		const triageButtons = (root: HTMLElement) =>
+			Array.from(
+				root.querySelectorAll<HTMLButtonElement>(
+					'.zotero-digest-detail > .zotero-digest-actions button'
+				)
+			);
+
+		it('shows a checking hint and blocks triage while the check runs', async () => {
+			const held = holdSearches();
+			const { click, root, texts, saved, fireKey } = await openView(DIRECTIONS, {
+				a: paper('a'),
+				bb: paper('bb'),
+			});
+
+			await click('.zotero-digest-actions button', 'Accept');
+
+			expect(held.pending).toHaveLength(1);
+			expect(
+				texts('.zotero-digest-hint').some((hint) =>
+					hint.includes('Checking Zotero')
+				)
+			).toBe(true);
+			expect(triageButtons(root)).toHaveLength(2);
+			expect(triageButtons(root).every((button) => button.disabled)).toBe(true);
+			await fireKey('ArrowRight');
+			await fireKey('ArrowLeft');
+			expect(searches).toHaveLength(1);
+			expect(root.textContent).not.toContain('Reject: reason');
+
+			await held.release({
+				body: [zoteroItem('EXIST5', { DOI: '10.1000/a' })],
+			});
+
+			expect(root.textContent).toContain('Already in Zotero');
+			expect(root.textContent).not.toContain('Checking Zotero');
+			await fireKey('Enter');
+			expect(saved().a).toMatchObject({
+				status: 'accepted',
+				zotero_key: 'EXIST5',
+				found_in_zotero: 'doi',
+			});
+		});
+
+		it('drops a check whose paper is no longer selected', async () => {
+			const held = holdSearches();
+			const { click, root, texts, saved, fireKey } = await openView(DIRECTIONS, {
+				a: paper('a'),
+				bb: paper('bb'),
+			});
+
+			await click('.zotero-digest-actions button', 'Accept');
+			await fireKey('ArrowDown');
+			expect(texts('.zotero-digest-title')).toEqual(['Title bb']);
+
+			await held.release({
+				body: [zoteroItem('EXIST6', { DOI: '10.1000/a' })],
+			});
+
+			expect(texts('.zotero-digest-title')).toEqual(['Title bb']);
+			expect(root.textContent).not.toContain('Already in Zotero');
+			expect(root.textContent).not.toContain('Confirm (Enter)');
+			expect(root.textContent).not.toContain('Checking Zotero');
+			expect(triageButtons(root).every((button) => !button.disabled)).toBe(true);
+			await fireKey('Enter');
+			expect(saved().a.status).toBe('unchecked');
+			expect(saved().bb.status).toBe('unchecked');
+			expect(searches).toHaveLength(1);
+		});
+
+		it('treats a check that throws like a failed lookup and keeps triage usable', async () => {
+			const findExisting = jest
+				.spyOn(ZoteroLocalClient.prototype, 'findExisting')
+				.mockRejectedValueOnce(new Error('boom'));
+			try {
+				const { click, root, texts, saved } = await openView(DIRECTIONS, {
+					a: paper('a'),
+				});
+
+				await click('.zotero-digest-actions button', 'Accept');
+
+				expect(findExisting).toHaveBeenCalledTimes(1);
+				expect(root.textContent).toContain('Confirm (Enter)');
+				expect(
+					texts('.zotero-digest-hint').some(
+						(hint) =>
+							hint.includes('Could not check Zotero') &&
+							hint.includes('boom')
+					)
+				).toBe(true);
+				expect(root.textContent).not.toContain('Skip');
+				expect(root.textContent).not.toContain('Checking Zotero');
+
+				await click('.zotero-digest-chip', 'Systems');
+				await click('.zotero-digest-actions button', 'Confirm');
+				await flushUi();
+
+				expect(posted).toHaveLength(1);
+				expect(saved().a).toMatchObject({
+					status: 'accepted',
+					zotero_key: 'ZK1',
+				});
+			} finally {
+				findExisting.mockRestore();
+			}
+		});
+
+		const ZOTERO_NOTICE = 'already created in Zotero';
+		const sawZoteroNotice = () =>
+			getNoticeMessages().some((message) => message.includes(ZOTERO_NOTICE));
+
+		it.each<[string, Record<string, unknown>]>([
+			[
+				'a paper skipped because it was found in Zotero',
+				{ zotero_key: 'EXIST7', found_in_zotero: 'doi' },
+			],
+			['a paper accepted for manual import', { manual_import: true }],
+		])(
+			'restores %s without claiming the plugin created a Zotero item',
+			async (_name, decision) => {
+				const { click, saved } = await openView(
+					{},
+					{
+						a: paper('a', {
+							status: 'accepted',
+							decided_at: '2026-11-06T00:00:00.000Z',
+							...decision,
+						}),
+					}
+				);
+
+				await click('.zotero-digest-list-row', 'Title a');
+				await click('.zotero-digest-detail button', 'Undo');
+
+				expect(saved().a.status).toBe('unchecked');
+				expect(saved().a).not.toHaveProperty('zotero_key');
+				expect(saved().a).not.toHaveProperty('found_in_zotero');
+				expect(saved().a).not.toHaveProperty('manual_import');
+				expect(sawZoteroNotice()).toBe(false);
+			}
+		);
 	});
 
 	it('disables triage when services are down or disabled and recovers on Recheck', async () => {
