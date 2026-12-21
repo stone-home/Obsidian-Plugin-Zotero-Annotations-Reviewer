@@ -473,21 +473,28 @@ export function renderNoteTemplateString(
 				authorsList.map((a) => `  - "${escapeYamlDoubleQuoted(a)}"`).join('\n')
 			: '[]';
 
-	return template
-		.replace(/\{\{\s*citekey\s*\}\}/g, () => cleanCitekey)
-		.replace(/\{\{\s*id\s*\}\}/g, () => cleanId)
-		.replace(/\{\{\s*title\s*\}\}/g, () => escapedTitle)
-		.replace(/\{\{\s*source_path\s*\}\}/g, () => cleanSourcePath)
-		.replace(/\{\{\s*source_name\s*\}\}/g, () => cleanSourceName)
-		.replace(/\{\{\s*report1_name\s*\}\}/g, () => cleanReport1Name)
-		.replace(/\{\{\s*report2_name\s*\}\}/g, () => cleanReport2Name)
-		.replace(/\{\{\s*date\s*\}\}/g, () => cleanDate)
-		.replace(/\{\{\s*atomic_title\s*\}\}/g, () => cleanAtomicTitle)
-		.replace(/\{\{\s*doi_or_url\s*\}\}/g, () => escapedDoiOrUrl)
-		.replace(/\{\{\s*short_name\s*\}\}/g, () => escapedShortName)
-		.replace(/\{\{\s*authors_yaml\s*\}\}/g, () => authorsYaml)
-		.replace(/\{\{\s*venue\s*\}\}/g, () => escapedVenue)
-		.replace(/\{\{\s*paper_type\s*\}\}/g, () => escapedPaperType);
+	return (
+		template
+			.replace(/\{\{\s*citekey\s*\}\}/g, () => cleanCitekey)
+			.replace(/\{\{\s*id\s*\}\}/g, () => cleanId)
+			.replace(/\{\{\s*title\s*\}\}/g, () => escapedTitle)
+			.replace(/\{\{\s*source_path\s*\}\}/g, () => cleanSourcePath)
+			.replace(/\{\{\s*source_name\s*\}\}/g, () => cleanSourceName)
+			.replace(/\{\{\s*report1_name\s*\}\}/g, () => cleanReport1Name)
+			.replace(/\{\{\s*report2_name\s*\}\}/g, () => cleanReport2Name)
+			// A quoted date stays a YAML date in the note, as the unquoted form did.
+			.replace(/(["'])\{\{\s*date\s*\}\}\1|\{\{\s*date\s*\}\}/g, () => cleanDate)
+			.replace(/\{\{\s*atomic_title\s*\}\}/g, () => cleanAtomicTitle)
+			.replace(/\{\{\s*doi_or_url\s*\}\}/g, () => escapedDoiOrUrl)
+			.replace(/\{\{\s*short_name\s*\}\}/g, () => escapedShortName)
+			// Quoted in templates so YAML editors keep it; the list replaces the quotes too.
+			.replace(
+				/(["'])\{\{\s*authors_yaml\s*\}\}\1|\{\{\s*authors_yaml\s*\}\}/g,
+				() => authorsYaml
+			)
+			.replace(/\{\{\s*venue\s*\}\}/g, () => escapedVenue)
+			.replace(/\{\{\s*paper_type\s*\}\}/g, () => escapedPaperType)
+	);
 }
 
 function normalizeYamlScalar(val: unknown): unknown {

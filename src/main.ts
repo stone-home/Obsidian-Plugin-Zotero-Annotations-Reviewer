@@ -308,6 +308,9 @@ export default class ZoteroGKPlugin extends Plugin {
 		) {
 			this.settings.paperWorkspace.highlightNotesFolder = data.fleetingNoteFolder;
 		}
+		// Highlight Notes (Fleeting) is the only folder field in the UI.
+		this.settings.fleetingNoteFolder =
+			this.settings.paperWorkspace.highlightNotesFolder;
 		if (!this.settings.paperWorkspace.templatesFolder?.trim()) {
 			this.settings.paperWorkspace.templatesFolder =
 				DEFAULT_PAPER_WORKSPACE.templatesFolder;

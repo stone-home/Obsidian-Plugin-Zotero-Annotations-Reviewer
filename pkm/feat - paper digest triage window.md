@@ -69,6 +69,16 @@ The metadata in Zotero should come from Zotero's own translators, because the in
 - When a paper has no DOI, or the lookup finds nothing, nothing is added to Zotero. The window then offers Accept, import manually. This marks the paper as accepted in the digest, and the user adds it to Zotero by hand.
 - Zotero's API does not download PDFs. Use Find Full Text in Zotero afterwards.
 
+### 1.4.1 Papers already in Zotero
+
+Accept first asks the local Zotero library whether it already holds the paper, so that no second copy is written. The check runs only when Accept is clicked. Opening the window, Refresh, selecting a paper and Reject never query Zotero.
+
+- The lookup searches My Library through the local API in the order DOI, title, URL, and stops at the first match. Group libraries are not searched. The DOI and URL steps use `qmode=everything`, the title step uses `qmode=titleCreatorYear`, and the plugin then compares each candidate itself.
+- Each comparison is strict. DOI ignores case and a `https://doi.org/` or `doi:` prefix, and also reads a `DOI:` line in Extra. Title ignores case and repeated spaces. URL ignores one trailing slash. Any other difference means a different paper.
+- A title or URL match with a different DOI usually means Zotero holds another version, such as the arXiv preprint. The panel shows which field matched and the item's DOI, so the user can correct the item in Zotero.
+- On a match the window shows the item, Show in Zotero, Skip (`Enter`) and Cancel (`Esc`). Skip marks the paper as accepted with the existing item key and `found_in_zotero` set to the field that matched. It writes nothing to Zotero, and Undo returns the paper to unchecked.
+- Without a match the usual accept panel opens and Skip is not shown. When the check itself fails, the accept panel opens with a hint, and Confirm still writes the item.
+
 ### 1.5 The window
 
 Triage is a short task, so the window is a separate popout that is opened, used and closed. It opens from the command Open Paper Digest or the sidebar icon. Opening it this way, or choosing Refresh, imports the incoming folder and then removes expired papers. A window that Obsidian restores at startup only displays the store and does no file work.

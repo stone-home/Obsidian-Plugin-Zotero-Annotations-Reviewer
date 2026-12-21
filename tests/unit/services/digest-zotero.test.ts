@@ -9,6 +9,7 @@ import {
 	DigestRecord,
 } from '../../../src/services/digest-types';
 import {
+	ZoteroExistingLookup,
 	ZoteroLocalClient,
 	ZoteroWriteResult,
 	acceptRecord,
@@ -347,6 +348,489 @@ describe('ZoteroLocalClient.createItem', () => {
 
 		expect(sent('authorize')[0].headers?.['Zotero-Server-ID']).toBe('');
 		expect(sent('items')[0].headers?.['Zotero-Server-ID']).toBe('');
+	});
+});
+
+describe('ZoteroLocalClient.findExisting', () => {
+	const PORT = 24119;
+	const DOI = '10.1000/xyz123';
+	const TITLE = 'Paged Attention for Serving';
+	const PAGE_URL = 'https://example.org/papers/42';
+	const record: DigestRecord = {
+		key: 'k1',
+		title: TITLE,
+		doi: DOI,
+		url: PAGE_URL,
+		status: 'unchecked',
+		added_at: '2026-11-01T00:00:00.000Z',
+	};
+
+	/** A Zotero API item as /items/top returns it. */
+	const zItem = (key: string, data: Record<string, unknown> = {}) => ({
+		key,
+		version: 7,
+		library: { type: 'user', id: 0 },
+		data: {
+			key,
+			version: 7,
+			itemType: 'journalArticle',
+			title: '',
+			DOI: '',
+			url: '',
+			extra: '',
+			...data,
+		},
+	});
+
+	type Answer = (params: URLSearchParams) => Reply;
+
+	/** Answers each search from a map keyed by `qmode|q`; anything else is `[]`. */
+	const byQuery =
+		(results: Record<string, unknown[]>): Answer =>
+		(params) => ({
+			text: JSON.stringify(
+				results[`${params.get('qmode')}|${params.get('q')}`] ?? []
+			),
+		});
+
+	function searchSetup(answer: Answer) {
+		const requests: DigestHttpRequest[] = [];
+		const http: DigestHttp = async (request) => {
+			requests.push(request);
+			const reply = answer(new URL(request.url).searchParams);
+			if (reply instanceof Error) throw reply;
+			return { status: 200, text: '[]', headers: {}, ...reply };
+		};
+		const client = new ZoteroLocalClient(http, () => PORT, {
+			get: async () => null,
+			set: async () => undefined,
+		});
+		const queries = () =>
+			requests.map((request) => {
+				const params = new URL(request.url).searchParams;
+				return [params.get('qmode'), params.get('q')];
+			});
+		const find = (r: DigestRecord = record): Promise<ZoteroExistingLookup> =>
+			client.findExisting(r);
+		return { client, requests, queries, find };
+	}
+
+	it('matches by DOI with one everything-mode search sent like status()', async () => {
+		const { requests, queries, find } = searchSetup(
+			byQuery({
+				[`everything|${DOI}`]: [
+					zItem('DOIKEY', {
+						title: 'Stored Title',
+						DOI: '10.1000/XYZ123',
+						url: 'https://publisher.example/x',
+					}),
+				],
+			})
+		);
+
+		expect(await find()).toEqual({
+			ok: true,
+			match: {
+				key: 'DOIKEY',
+				title: 'Stored Title',
+				doi: '10.1000/XYZ123',
+				url: 'https://publisher.example/x',
+				by: 'doi',
+			},
+		});
+		expect(requests).toHaveLength(1);
+		const sent = new URL(requests[0].url);
+		expect(`${sent.origin}${sent.pathname}`).toBe(
+			`http://127.0.0.1:${PORT}/api/users/0/items/top`
+		);
+		expect(requests[0].method).toBe('GET');
+		expect(requests[0].headers).toEqual({
+			'Zotero-API-Version': '3',
+			'Zotero-Allowed-Request': '1',
+			'User-Agent': 'obsidian/zotero',
+		});
+		expect(queries()).toEqual([['everything', DOI]]);
+	});
+
+	it('falls back to the title when the DOI step only finds another DOI, then stops', async () => {
+		const quoted = { ...record, title: 'The "Paged" Attention Kernel' };
+		const preprint = zItem('ARXIV1', {
+			itemType: 'preprint',
+			title: 'The "Paged" Attention Kernel',
+			DOI: '10.48550/arXiv.2309.06180',
+			url: 'https://arxiv.org/abs/2309.06180',
+		});
+		const { queries, find } = searchSetup(
+			byQuery({
+				[`everything|${DOI}`]: [preprint],
+				'titleCreatorYear|The Paged Attention Kernel': [preprint],
+			})
+		);
+
+		expect(await find(quoted)).toEqual({
+			ok: true,
+			match: {
+				key: 'ARXIV1',
+				title: 'The "Paged" Attention Kernel',
+				doi: '10.48550/arXiv.2309.06180',
+				url: 'https://arxiv.org/abs/2309.06180',
+				by: 'title',
+			},
+		});
+		expect(queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', 'The Paged Attention Kernel'],
+		]);
+	});
+
+	it('falls back to the URL when DOI and title find nothing', async () => {
+		const { queries, find } = searchSetup(
+			byQuery({
+				[`titleCreatorYear|${TITLE}`]: [zItem('NEAR', { title: `${TITLE}.` })],
+				[`everything|${PAGE_URL}`]: [
+					zItem('BYURL', {
+						title: 'Stored under another title',
+						url: PAGE_URL,
+					}),
+				],
+			})
+		);
+
+		expect(await find()).toEqual({
+			ok: true,
+			match: {
+				key: 'BYURL',
+				title: 'Stored under another title',
+				url: PAGE_URL,
+				by: 'url',
+			},
+		});
+		expect(queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', TITLE],
+			['everything', PAGE_URL],
+		]);
+	});
+
+	it('reports no match after all three steps find nothing', async () => {
+		const { queries, find } = searchSetup(byQuery({}));
+
+		const result = await find();
+
+		expect(result).toEqual({ ok: true });
+		expect(result.ok && result.match).toBeFalsy();
+		expect(queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', TITLE],
+			['everything', PAGE_URL],
+		]);
+	});
+
+	it('skips the DOI search without a DOI and the URL search without a URL', async () => {
+		const titleOnly = searchSetup(byQuery({}));
+		expect(
+			await titleOnly.find({ ...record, doi: undefined, url: undefined })
+		).toEqual({ ok: true });
+		expect(titleOnly.queries()).toEqual([['titleCreatorYear', TITLE]]);
+
+		const noUrl = searchSetup(byQuery({}));
+		expect(await noUrl.find({ ...record, url: undefined })).toEqual({ ok: true });
+		expect(noUrl.queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', TITLE],
+		]);
+
+		const noDoi = searchSetup(
+			byQuery({ [`everything|${PAGE_URL}`]: [zItem('U', { url: PAGE_URL })] })
+		);
+		expect(await noDoi.find({ ...record, doi: undefined })).toMatchObject({
+			ok: true,
+			match: { key: 'U', by: 'url' },
+		});
+		expect(noDoi.queries()).toEqual([
+			['titleCreatorYear', TITLE],
+			['everything', PAGE_URL],
+		]);
+	});
+
+	it('gives an empty title and leaves out an empty URL in the match', async () => {
+		const { find } = searchSetup(
+			byQuery({
+				[`everything|${DOI}`]: [
+					{ key: 'BARE', data: { key: 'BARE', itemType: 'book', DOI } },
+				],
+			})
+		);
+
+		expect(await find()).toEqual({
+			ok: true,
+			match: { key: 'BARE', title: '', doi: DOI, by: 'doi' },
+		});
+	});
+
+	describe('DOI equality', () => {
+		it.each<[string, string, string]>([
+			['case and surrounding spaces', '10.1000/ABC.def', '  10.1000/abc.DEF '],
+			[
+				'an https://doi.org/ prefix',
+				'10.1000/abc.def',
+				'https://doi.org/10.1000/abc.def',
+			],
+			[
+				'an http://dx.doi.org/ prefix',
+				'10.1000/abc.def',
+				'http://dx.doi.org/10.1000/ABC.DEF',
+			],
+			[
+				'an https://dx.doi.org/ prefix',
+				'10.1000/abc.def',
+				'https://dx.doi.org/10.1000/abc.def',
+			],
+			[
+				'an http://doi.org/ prefix',
+				'10.1000/abc.def',
+				'http://doi.org/10.1000/abc.def',
+			],
+			['a doi: prefix', '10.1000/abc.def', 'doi:10.1000/abc.def'],
+			[
+				'a prefix on the record side',
+				'https://doi.org/10.1000/ABC.def',
+				'10.1000/abc.def',
+			],
+		])('matches despite %s', async (_name, recordDoi, itemDoi) => {
+			const { find, queries } = searchSetup(
+				byQuery({
+					[`everything|${recordDoi}`]: [zItem('D1', { DOI: itemDoi })],
+				})
+			);
+
+			expect(await find({ ...record, doi: recordDoi })).toMatchObject({
+				ok: true,
+				match: { key: 'D1', by: 'doi' },
+			});
+			expect(queries()).toHaveLength(1);
+		});
+
+		it.each<[string, string]>([
+			['an arXiv DOI for a publisher DOI', '10.48550/arXiv.xyz123'],
+			['a DOI that only starts the same', '10.1000/xyz12'],
+			['a DOI that only ends the same', '10.1000/xyz1234'],
+		])('does not match %s', async (_name, itemDoi) => {
+			const { find, queries } = searchSetup(
+				byQuery({ [`everything|${DOI}`]: [zItem('OTHER', { DOI: itemDoi })] })
+			);
+
+			expect(await find({ ...record, url: undefined })).toEqual({ ok: true });
+			expect(queries()).toHaveLength(2);
+		});
+
+		it('reads the DOI from a DOI line in extra', async () => {
+			const { find } = searchSetup(
+				byQuery({
+					[`everything|${DOI}`]: [
+						{
+							key: 'EXTRA1',
+							data: {
+								key: 'EXTRA1',
+								itemType: 'conferencePaper',
+								title: 'Stored Paper',
+								extra: `arXiv: 2309.06180\nDOI: ${DOI.toUpperCase()}\nCitation Key: x2026`,
+							},
+						},
+					],
+				})
+			);
+
+			expect(await find()).toMatchObject({
+				ok: true,
+				match: { key: 'EXTRA1', title: 'Stored Paper', by: 'doi' },
+			});
+		});
+
+		it('does not take a different DOI in extra as a match', async () => {
+			const { find } = searchSetup(
+				byQuery({
+					[`everything|${DOI}`]: [
+						zItem('EXTRA2', { extra: 'DOI: 10.48550/arXiv.xyz123' }),
+					],
+				})
+			);
+
+			expect(await find({ ...record, url: undefined })).toEqual({ ok: true });
+		});
+
+		it.each<[string, Record<string, unknown>]>([
+			['a doi: prefix followed by a space', { DOI: `doi: ${DOI}` }],
+			['an upper-case DOI: prefix', { DOI: `DOI:${DOI.toUpperCase()}` }],
+			['a lower-case doi line in extra', { extra: `doi: ${DOI}` }],
+		])('also matches %s', async (_name, fields) => {
+			const { find } = searchSetup(
+				byQuery({ [`everything|${DOI}`]: [zItem('LOOSE', fields)] })
+			);
+
+			expect(await find()).toMatchObject({
+				ok: true,
+				match: { key: 'LOOSE', by: 'doi' },
+			});
+		});
+	});
+
+	describe('title equality', () => {
+		it.each<[string, string]>([
+			['case', 'paged attention FOR serving'],
+			['surrounding spaces', `   ${TITLE}  `],
+			['runs of whitespace', 'Paged   Attention\tfor\n Serving'],
+		])('matches despite %s', async (_name, itemTitle) => {
+			const { find } = searchSetup(
+				byQuery({
+					[`titleCreatorYear|${TITLE}`]: [zItem('T1', { title: itemTitle })],
+				})
+			);
+
+			expect(await find({ ...record, doi: undefined, url: undefined })).toEqual({
+				ok: true,
+				match: { key: 'T1', title: itemTitle, by: 'title' },
+			});
+		});
+
+		it.each<[string, string]>([
+			['a trailing period', `${TITLE}.`],
+			['a dash for a space', 'Paged-Attention for Serving'],
+			['an added colon', 'Paged Attention: for Serving'],
+			['an extra word', `${TITLE} Revisited`],
+			['a missing word', 'Paged Attention Serving'],
+		])('does not match %s', async (_name, itemTitle) => {
+			const { find } = searchSetup(
+				byQuery({
+					[`titleCreatorYear|${TITLE}`]: [zItem('T2', { title: itemTitle })],
+				})
+			);
+
+			expect(await find({ ...record, doi: undefined, url: undefined })).toEqual({
+				ok: true,
+			});
+		});
+	});
+
+	describe('URL equality', () => {
+		it.each<[string, string, string]>([
+			['a trailing slash on the item', PAGE_URL, `${PAGE_URL}/`],
+			['a trailing slash on the record', `${PAGE_URL}/`, PAGE_URL],
+			['surrounding spaces', PAGE_URL, `  ${PAGE_URL} `],
+		])('matches despite %s', async (_name, recordUrl, itemUrl) => {
+			const { find } = searchSetup(
+				byQuery({
+					[`everything|${recordUrl}`]: [zItem('U1', { url: itemUrl })],
+				})
+			);
+
+			expect(await find({ ...record, doi: undefined, url: recordUrl })).toEqual({
+				ok: true,
+				match: { key: 'U1', title: '', url: itemUrl, by: 'url' },
+			});
+		});
+
+		it.each<[string, string]>([
+			['a different case', 'https://example.org/Papers/42'],
+			['another scheme', 'http://example.org/papers/42'],
+			['a query string', `${PAGE_URL}?ref=feed`],
+			['two trailing slashes', `${PAGE_URL}//`],
+		])('does not match %s', async (_name, itemUrl) => {
+			const { find } = searchSetup(
+				byQuery({ [`everything|${PAGE_URL}`]: [zItem('U2', { url: itemUrl })] })
+			);
+
+			expect(await find({ ...record, doi: undefined })).toEqual({ ok: true });
+		});
+	});
+
+	it('ignores note, attachment and annotation items', async () => {
+		const children = (field: Record<string, unknown>) =>
+			['note', 'attachment', 'annotation'].map((itemType) =>
+				zItem(`CHILD-${itemType}`, { itemType, ...field })
+			);
+		const { find, queries } = searchSetup(
+			byQuery({
+				[`everything|${DOI}`]: children({ DOI, extra: `DOI: ${DOI}` }),
+				[`titleCreatorYear|${TITLE}`]: children({ title: TITLE }),
+				[`everything|${PAGE_URL}`]: children({ url: PAGE_URL }),
+			})
+		);
+
+		expect(await find()).toEqual({ ok: true });
+		expect(queries()).toHaveLength(3);
+	});
+
+	it('takes the regular item after skipped child items', async () => {
+		const { find } = searchSetup(
+			byQuery({
+				[`everything|${DOI}`]: [
+					zItem('ATT', { itemType: 'attachment', DOI }),
+					zItem('REAL', { DOI }),
+				],
+			})
+		);
+
+		expect(await find()).toMatchObject({
+			ok: true,
+			match: { key: 'REAL', by: 'doi' },
+		});
+	});
+
+	it.each<[string, Reply, string]>([
+		[
+			'HTTP 403',
+			{ status: 403, text: 'Local API is not enabled' },
+			'Zotero local API is not enabled',
+		],
+		[
+			'another status',
+			{ status: 500, text: 'boom' },
+			'Zotero search failed (HTTP 500)',
+		],
+		[
+			'a failed request',
+			new Error('connect ECONNREFUSED'),
+			'Zotero is not reachable',
+		],
+		[
+			'an unreadable body',
+			{ text: 'not json' },
+			'Zotero returned an unreadable search result',
+		],
+	])('stops at the first search and reports %s', async (_name, reply, reason) => {
+		const { find, requests } = searchSetup(() => reply);
+
+		expect(await find()).toEqual({ ok: false, reason });
+		expect(requests).toHaveLength(1);
+	});
+
+	it('stops when a later step fails', async () => {
+		const { find, queries } = searchSetup((params) =>
+			params.get('qmode') === 'titleCreatorYear'
+				? { status: 500 }
+				: { text: '[]' }
+		);
+
+		expect(await find()).toEqual({
+			ok: false,
+			reason: 'Zotero search failed (HTTP 500)',
+		});
+		expect(queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', TITLE],
+		]);
+	});
+
+	it('treats a JSON body that is not a list as no candidates and goes on', async () => {
+		const { find, queries } = searchSetup(() => ({ text: '{}' }));
+
+		expect(await find()).toEqual({ ok: true });
+		expect(queries()).toEqual([
+			['everything', DOI],
+			['titleCreatorYear', TITLE],
+			['everything', PAGE_URL],
+		]);
 	});
 });
 

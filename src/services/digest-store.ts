@@ -142,6 +142,22 @@ export class DigestStore {
 		record.decided_at = this.now().toISOString();
 	}
 
+	/**
+	 * Marks a paper as accepted because Zotero already holds it. Nothing is
+	 * written to Zotero; the record points at the existing item.
+	 */
+	markInZotero(
+		key: string,
+		zoteroKey: string,
+		by: NonNullable<DigestRecord['found_in_zotero']>
+	): void {
+		const record = this.require(key);
+		record.status = 'accepted';
+		record.zotero_key = zoteroKey;
+		record.found_in_zotero = by;
+		record.decided_at = this.now().toISOString();
+	}
+
 	/** Returns a decided paper to the unchecked state and clears the decision. */
 	restore(key: string): void {
 		const record = this.require(key);
@@ -152,6 +168,7 @@ export class DigestStore {
 		delete record.collections;
 		delete record.zotero_key;
 		delete record.manual_import;
+		delete record.found_in_zotero;
 	}
 
 	/** Import batches that still have unchecked papers. */

@@ -51,6 +51,84 @@ export type ZoteroKeyStore = {
 export type DigestAcceptResult =
 	{ ok: true; key: string } | { ok: false; reason: string };
 
+/** The field by which a library item was found to be the same paper. */
+export type ZoteroMatchField = NonNullable<DigestRecord['found_in_zotero']>;
+
+/** A library item that is the same paper as a digest record. */
+export type ZoteroExistingItem = {
+	key: string;
+	title: string;
+	doi?: string;
+	url?: string;
+	by: ZoteroMatchField;
+};
+
+/** Outcome of looking a paper up in the local library. */
+export type ZoteroExistingLookup =
+	{ ok: true; match?: ZoteroExistingItem } | { ok: false; reason: string };
+
+type LibraryItem = { key: string; data: Record<string, unknown> };
+type LibrarySearch = { ok: true; items: LibraryItem[] } | { ok: false; reason: string };
+
+const CHILD_ITEM_TYPES = new Set(['note', 'attachment', 'annotation']);
+const DOI_PREFIX = /^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:)/;
+
+const textOf = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+/** DOIs are case-insensitive; a resolver or `doi:` prefix is not part of the DOI. */
+function normaliseDoi(value: string): string {
+	return value.trim().toLowerCase().replace(DOI_PREFIX, '').trim();
+}
+
+function normaliseTitle(value: string): string {
+	return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function normaliseUrl(value: string): string {
+	const url = value.trim();
+	return url.endsWith('/') ? url.slice(0, -1) : url;
+}
+
+/** The item's DOI field plus any `DOI:` line in Extra (types without a DOI field). */
+function itemDois(data: Record<string, unknown>): string[] {
+	const dois = [textOf(data.DOI)];
+	for (const line of textOf(data.extra).split(/\r?\n/)) {
+		const found = /^\s*DOI:\s*(\S+)/i.exec(line);
+		if (found) dois.push(found[1]);
+	}
+	return dois;
+}
+
+/** Strict equality per field: only case, spacing and the listed prefixes are ignored. */
+const SAME_PAPER: Record<
+	ZoteroMatchField,
+	(record: DigestRecord, data: Record<string, unknown>) => boolean
+> = {
+	doi: (record, data) =>
+		itemDois(data).some(
+			(doi) => normaliseDoi(doi) === normaliseDoi(record.doi ?? '')
+		),
+	title: (record, data) =>
+		normaliseTitle(textOf(data.title)) === normaliseTitle(record.title),
+	url: (record, data) =>
+		normaliseUrl(textOf(data.url)) === normaliseUrl(record.url ?? ''),
+};
+
+/** Top-level regular items of a library search response. */
+function readLibraryItems(parsed: unknown): LibraryItem[] {
+	const items: LibraryItem[] = [];
+	for (const entry of Array.isArray(parsed) ? parsed : []) {
+		const data = entry?.data as Record<string, unknown> | undefined;
+		if (typeof data !== 'object' || data === null) continue;
+		const key = typeof entry.key === 'string' ? entry.key : data.key;
+		if (typeof key !== 'string' || CHILD_ITEM_TYPES.has(textOf(data.itemType))) {
+			continue;
+		}
+		items.push({ key, data });
+	}
+	return items;
+}
+
 /** Orders collections as a tree and gives each its full path. */
 export function buildCollectionList(raw: unknown): ZoteroCollection[] {
 	type Node = { key: string; name: string; parent: string | null };
@@ -232,6 +310,65 @@ export class ZoteroLocalClient {
 			return this.readWriteResult(response.text);
 		} catch (e) {
 			return { ok: false, reason: (e as Error).message };
+		}
+	}
+
+	/**
+	 * Looks for the same paper in the library: by DOI, then title, then URL.
+	 * Each step runs only when the earlier ones found nothing.
+	 */
+	async findExisting(record: DigestRecord): Promise<ZoteroExistingLookup> {
+		const steps: [ZoteroMatchField, string | undefined, string][] = [
+			['doi', record.doi, 'everything'],
+			['title', record.title.replace(/"/g, ''), 'titleCreatorYear'],
+			['url', record.url, 'everything'],
+		];
+		for (const [by, q, qmode] of steps) {
+			if (!q?.trim()) continue;
+			const found = await this.searchLibrary(q, qmode);
+			if (!found.ok) return found;
+			const item = found.items.find((entry) =>
+				SAME_PAPER[by](record, entry.data)
+			);
+			if (!item) continue;
+			const match: ZoteroExistingItem = {
+				key: item.key,
+				title: textOf(item.data.title),
+				by,
+			};
+			if (textOf(item.data.DOI)) match.doi = textOf(item.data.DOI);
+			if (textOf(item.data.url)) match.url = textOf(item.data.url);
+			return { ok: true, match };
+		}
+		return { ok: true };
+	}
+
+	/** Runs a quick search over top-level items of the user library. */
+	private async searchLibrary(q: string, qmode: string): Promise<LibrarySearch> {
+		const params = new URLSearchParams({ q, qmode });
+		let response: DigestHttpResponse;
+		try {
+			response = await this.http({
+				url: this.url(`/api/users/0/items/top?${params.toString()}`),
+				method: 'GET',
+				headers: BASE_HEADERS,
+			});
+		} catch {
+			return { ok: false, reason: 'Zotero is not reachable' };
+		}
+		if (response.status === 403) {
+			return { ok: false, reason: 'Zotero local API is not enabled' };
+		}
+		if (response.status !== 200) {
+			return {
+				ok: false,
+				reason: `Zotero search failed (HTTP ${response.status})`,
+			};
+		}
+		try {
+			return { ok: true, items: readLibraryItems(JSON.parse(response.text)) };
+		} catch {
+			return { ok: false, reason: 'Zotero returned an unreadable search result' };
 		}
 	}
 

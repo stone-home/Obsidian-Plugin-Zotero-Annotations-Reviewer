@@ -149,6 +149,76 @@ describe('DigestStore', () => {
 		expect(() => store.restore('missing')).toThrow('Paper not found');
 	});
 
+	it('throws when marking a paper that is not stored as found in Zotero', () => {
+		expect(() => store.markInZotero('missing', 'ZK', 'doi')).toThrow(
+			'Paper not found'
+		);
+	});
+
+	it('marks a paper already in Zotero as accepted against the existing item', () => {
+		store.add({ key: 'a', title: 'A', doi: '10.1000/a' });
+		now = new Date('2026-11-03T00:00:00Z');
+
+		store.markInZotero('A', 'EXIST1', 'title');
+
+		expect(store.get('a')).toEqual({
+			key: 'a',
+			title: 'A',
+			doi: '10.1000/a',
+			status: 'accepted',
+			added_at: '2026-11-01T00:00:00.000Z',
+			decided_at: '2026-11-03T00:00:00.000Z',
+			zotero_key: 'EXIST1',
+			found_in_zotero: 'title',
+		});
+		expect(store.get('a')).not.toHaveProperty('manual_import');
+		expect(store.get('a')).not.toHaveProperty('directions');
+		expect(store.get('a')).not.toHaveProperty('collections');
+		expect(store.counts()).toEqual({ unchecked: 0, accepted: 1, rejected: 0 });
+	});
+
+	it.each(['doi', 'title', 'url'] as const)(
+		'records how the paper matched (%s)',
+		(by) => {
+			store.add({ key: 'a', title: 'A' });
+
+			store.markInZotero('a', 'EXIST1', by);
+
+			expect(store.get('a')?.found_in_zotero).toBe(by);
+		}
+	);
+
+	it('restores a paper found in Zotero and clears the match', () => {
+		store.add({ key: 'a', title: 'A' });
+		store.markInZotero('a', 'EXIST1', 'doi');
+
+		store.restore('a');
+
+		expect(store.get('a')).toEqual({
+			key: 'a',
+			title: 'A',
+			status: 'unchecked',
+			added_at: '2026-11-01T00:00:00.000Z',
+		});
+		expect(store.get('a')).not.toHaveProperty('found_in_zotero');
+		expect(store.get('a')).not.toHaveProperty('zotero_key');
+	});
+
+	it('keeps the Zotero match through save and load', async () => {
+		store.add({ key: 'a', title: 'A' });
+		store.markInZotero('a', 'EXIST1', 'url');
+		await store.save();
+
+		const reloaded = new DigestStore(files, STORE_PATH);
+		await reloaded.load();
+
+		expect(reloaded.get('a')).toMatchObject({
+			status: 'accepted',
+			zotero_key: 'EXIST1',
+			found_in_zotero: 'url',
+		});
+	});
+
 	it('reports batches that still have unchecked papers and withdraws one', () => {
 		store.add({ key: 'a', title: 'A' }, 'bib-2');
 		store.add({ key: 'b', title: 'B' }, 'bib-1');

@@ -1721,3 +1721,43 @@ describe('PaperHubService', () => {
 		).resolves.toBe('900-Templates/prompt-custom-prompt.md');
 	});
 });
+
+describe('default note templates survive a YAML editor rewrite', () => {
+	const templates = {
+		report1: DEFAULT_REPORT1_NOTE_TEMPLATE,
+		report2: DEFAULT_REPORT2_NOTE_TEMPLATE,
+		takeaway: DEFAULT_TAKEAWAY_NOTE_TEMPLATE,
+		core: DEFAULT_CORE_NOTE_TEMPLATE,
+		atomic: DEFAULT_ATOMIC_NOTE_TEMPLATE,
+	};
+
+	it.each(Object.entries(templates))(
+		'%s keeps every placeholder as a string and renders after the rewrite',
+		(_name, template) => {
+			const fm = template.match(/^---\n([\s\S]*?)\n---\n/)![1];
+			const parsed = yaml.load(fm) as Record<string, unknown>;
+			const collect = (v: unknown): unknown[] =>
+				Array.isArray(v) ? v.flatMap(collect) : [v];
+			for (const value of Object.values(parsed).flatMap(collect)) {
+				expect(value === null || typeof value !== 'object').toBe(true);
+			}
+
+			const rewritten = template.replace(fm, yaml.dump(parsed).trimEnd());
+			const rendered = renderNoteTemplateString(rewritten, {
+				citekey: 'tian2026',
+				id: 'abc123',
+				date: '2026-11-18',
+				authors: ['Kaiyuan Tian'],
+			});
+			expect(rendered).not.toMatch(
+				/\{\{\s*(id|date|citekey|authors_yaml)\s*\}\}/
+			);
+			const out = yaml.load(
+				rendered.match(/^---\n([\s\S]*?)\n---\n/)![1]
+			) as Record<string, unknown>;
+			expect(out.create).toEqual(new Date('2026-11-18T00:00:00.000Z'));
+			if ('id' in out) expect(out.id).toBe('abc123');
+			if ('author' in out) expect(out.author).toEqual(['Kaiyuan Tian']);
+		}
+	);
+});

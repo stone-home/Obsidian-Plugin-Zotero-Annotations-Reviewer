@@ -345,14 +345,6 @@ export class ZoteroSettingTab extends PluginSettingTab {
 			cls: 'setting-item-description zotero-desc-tight',
 		});
 
-		const syncRefs: {
-			highlightNotes: TextComponent | null;
-			fleetingFolder: TextComponent | null;
-		} = {
-			highlightNotes: null,
-			fleetingFolder: null,
-		};
-
 		const addPathRow = (
 			name: string,
 			desc: string,
@@ -362,7 +354,6 @@ export class ZoteroSettingTab extends PluginSettingTab {
 				labelKey?: keyof PaperWorkspaceConfig;
 				defaultLabel?: string;
 				afterSave?: (val: string) => void;
-				onInitRef?: (ref: TextComponent) => void;
 			}
 		): void => {
 			const labelRef: { current: TextComponent | null } = { current: null };
@@ -390,7 +381,6 @@ export class ZoteroSettingTab extends PluginSettingTab {
 
 			setting.addText((text) => {
 				rowRef.current = text;
-				if (options?.onInitRef) options.onInitRef(text);
 				text.setPlaceholder?.(defaultVal);
 				text.setValue(ws[key]).onChange(async (val) => {
 					ws[key] = val.trim();
@@ -472,10 +462,6 @@ export class ZoteroSettingTab extends PluginSettingTab {
 			{
 				afterSave: (val) => {
 					this.plugin.settings.fleetingNoteFolder = val;
-					syncRefs.fleetingFolder?.setValue(val);
-				},
-				onInitRef: (ref) => {
-					syncRefs.highlightNotes = ref;
 				},
 			}
 		);
@@ -506,25 +492,6 @@ export class ZoteroSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					})
 			);
-
-		new Setting(zoteroConnCard)
-			.setName('Fleeting Notes Folder')
-			.setDesc(
-				'Folder where exported highlight / fleeting notes are stored (synced with Highlight Notes in Paper Workspace Layout).'
-			)
-			.addText((text) => {
-				syncRefs.fleetingFolder = text;
-				text.setPlaceholder?.(DEFAULT_PAPER_WORKSPACE.highlightNotesFolder);
-				text.setValue(
-					this.plugin.settings.fleetingNoteFolder || ws.highlightNotesFolder
-				).onChange(async (value) => {
-					const trimmed = value.trim();
-					this.plugin.settings.fleetingNoteFolder = trimmed;
-					ws.highlightNotesFolder = trimmed;
-					syncRefs.highlightNotes?.setValue(trimmed);
-					await this.plugin.saveSettings();
-				});
-			});
 
 		new Setting(zoteroConnCard)
 			.setName('Citation Key Name')

@@ -136,6 +136,7 @@ describe('ZoteroGKPlugin integration lifecycle', () => {
 			expect(plugin.settings.paperWorkspace.highlightNotesFolder).toBe(
 				'Legacy-Fleeting'
 			);
+			expect(plugin.settings.fleetingNoteFolder).toBe('Legacy-Fleeting');
 			expect(plugin.settings.paperWorkspace.templatesFolder).toBe(
 				'900-Templates'
 			);
